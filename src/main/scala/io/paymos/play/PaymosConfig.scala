@@ -4,7 +4,8 @@ import io.paymos.play.core.{
   PaymosCatalog,
   PaymosCheckoutUrlValidator,
   PaymosRedactor,
-  PaymosSigner
+  PaymosSigner,
+  PaymosWebhookVerifier
 }
 import play.api.Configuration
 
@@ -51,6 +52,46 @@ final case class PaymosConfig(
         "paymos.webhook.previous-secret requires paymos.webhook.secret to be configured."
       )
   }
+
+  /** Expected webhook `data.is_test` environment inferred strictly from `paymos.api-key`, or `None`
+    * when outbound API credentials are not configured.
+    */
+  val apiKeyExpectedIsTest: Option[Boolean] =
+    apiKeyMetadata.map(_.environment == PaymosRedactor.KeyEnvironment.Sandbox)
+
+  private val primaryWebhookIsTest: Option[Boolean] =
+    webhookSecret.flatMap(PaymosWebhookVerifier.inferWebhookSecretIsTest)
+
+  private val previousWebhookIsTest: Option[Boolean] =
+    previousWebhookSecret.flatMap(PaymosWebhookVerifier.inferWebhookSecretIsTest)
+
+  if apiKeyExpectedIsTest.isDefined && primaryWebhookIsTest.isDefined &&
+    apiKeyExpectedIsTest != primaryWebhookIsTest
+  then
+    throw new IllegalArgumentException(
+      "paymos.webhook.secret environment prefix (whsec_live_/whsec_test_) must match paymos.api-key environment."
+    )
+
+  if apiKeyExpectedIsTest.isDefined && previousWebhookIsTest.isDefined &&
+    apiKeyExpectedIsTest != previousWebhookIsTest
+  then
+    throw new IllegalArgumentException(
+      "paymos.webhook.previous-secret environment prefix (whsec_live_/whsec_test_) must match paymos.api-key environment."
+    )
+
+  if primaryWebhookIsTest.isDefined && previousWebhookIsTest.isDefined &&
+    primaryWebhookIsTest != previousWebhookIsTest
+  then
+    throw new IllegalArgumentException(
+      "paymos.webhook.previous-secret environment prefix (whsec_live_/whsec_test_) must match paymos.webhook.secret environment."
+    )
+
+  /** Expected webhook `data.is_test` environment inferred from configured `paymos.api-key` and/or
+    * explicit `whsec_live_`/`whsec_test_` webhook signing secret prefixes, or `None` when
+    * webhook-only with generic unprefixed `whsec_*` secret(s).
+    */
+  val expectedWebhookIsTest: Option[Boolean] =
+    apiKeyExpectedIsTest.orElse(primaryWebhookIsTest).orElse(previousWebhookIsTest)
 
   require(
     webhookToleranceSeconds >= PaymosCatalog.MinWebhookToleranceSeconds &&

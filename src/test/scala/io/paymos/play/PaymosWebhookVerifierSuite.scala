@@ -278,3 +278,83 @@ final class PaymosWebhookVerifierSuite extends FunSuite:
         .reason,
       Some(PaymosWebhookVerifier.FailureReason.InvalidEnvelope)
     )
+
+  test("inferWebhookSecretIsTest and verifyWithMatchedSecret track explicit secret prefixes and conflicts"):
+    assertEquals(PaymosWebhookVerifier.inferWebhookSecretIsTest("whsec_live_abc123"), Some(false))
+    assertEquals(PaymosWebhookVerifier.inferWebhookSecretIsTest("whsec_test_abc123"), Some(true))
+    assertEquals(PaymosWebhookVerifier.inferWebhookSecretIsTest("whsec_generic_abc123"), None)
+    assertEquals(PaymosWebhookVerifier.inferWebhookSecretIsTest("whsec_LIVE_abc123"), None)
+    assertEquals(PaymosWebhookVerifier.inferWebhookSecretIsTest("pk_live_not_whsec"), None)
+    assertEquals(PaymosWebhookVerifier.inferWebhookSecretIsTest(null), None)
+
+    val body = sampleBody("evt_env_verify_1")
+    val liveSecret = "whsec_live_primary_001"
+    val testSecret = "whsec_test_rotated_002"
+    val genericSecret = "whsec_generic_003"
+
+    // 1. Live primary secret -> matchedSecretIsTest = Some(false)
+    val sigLive = PaymosWebhookVerifier.generateHeader(liveSecret, body, now)
+    val resLive = PaymosWebhookVerifier.verifyWithMatchedSecret(
+      primarySecret = Some(liveSecret),
+      previousSecret = Some(genericSecret),
+      signatureHeader = Some(sigLive),
+      rawBody = body,
+      nowSeconds = now
+    )
+    assert(resLive.result.valid)
+    assertEquals(resLive.result.matchedSecretIndex, Some(0))
+    assertEquals(resLive.matchedSecretIsTest, Some(false))
+    assertEquals(resLive.environmentConflict, false)
+
+    // 2. Rotated previous test secret -> matchedSecretIsTest = Some(true)
+    val sigTest = PaymosWebhookVerifier.generateHeader(testSecret, body, now)
+    val resTest = PaymosWebhookVerifier.verifyWithMatchedSecret(
+      primarySecret = Some(genericSecret),
+      previousSecret = Some(testSecret),
+      signatureHeader = Some(sigTest),
+      rawBody = body,
+      nowSeconds = now
+    )
+    assert(resTest.result.valid)
+    assertEquals(resTest.result.matchedSecretIndex, Some(1))
+    assertEquals(resTest.matchedSecretIsTest, Some(true))
+    assertEquals(resTest.environmentConflict, false)
+
+    // 3. Generic unprefixed secret -> matchedSecretIsTest = None
+    val sigGeneric = PaymosWebhookVerifier.generateHeader(genericSecret, body, now)
+    val resGeneric = PaymosWebhookVerifier.verifyWithMatchedSecret(
+      primarySecret = Some(genericSecret),
+      previousSecret = Some(genericSecret),
+      signatureHeader = Some(sigGeneric),
+      rawBody = body,
+      nowSeconds = now
+    )
+    assert(resGeneric.result.valid)
+    assertEquals(resGeneric.result.matchedSecretIndex, Some(0))
+    assertEquals(resGeneric.matchedSecretIsTest, None)
+    assertEquals(resGeneric.environmentConflict, false)
+
+    // 4. Dual-environment rotated header matching both whsec_live_* and whsec_test_* flags environmentConflict
+    val sigDualConflict = PaymosWebhookVerifier.generateRotatedHeader(liveSecret, testSecret, body, now)
+    val resConflict = PaymosWebhookVerifier.verifyWithMatchedSecret(
+      primarySecret = Some(liveSecret),
+      previousSecret = Some(testSecret),
+      signatureHeader = Some(sigDualConflict),
+      rawBody = body,
+      nowSeconds = now
+    )
+    assert(resConflict.result.valid)
+    assertEquals(resConflict.matchedSecretIsTest, None)
+    assertEquals(resConflict.environmentConflict, true)
+
+    // 5. Invalid signature returns None and environmentConflict = false
+    val resFail = PaymosWebhookVerifier.verifyWithMatchedSecret(
+      primarySecret = Some(liveSecret),
+      previousSecret = None,
+      signatureHeader = Some(sigTest),
+      rawBody = body,
+      nowSeconds = now
+    )
+    assert(!resFail.result.valid)
+    assertEquals(resFail.matchedSecretIsTest, None)
+    assertEquals(resFail.environmentConflict, false)

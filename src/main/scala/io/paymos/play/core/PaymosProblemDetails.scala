@@ -242,6 +242,22 @@ object PaymosProblemDetails:
     case 504 => "Gateway Timeout"
     case _   => "Paymos API Error"
 
+  /** Constructs a canonical HTTP `403 Forbidden` RFC 9457 Problem Details envelope for webhook
+    * environment mismatches (`code = "environment_mismatch"`).
+    *
+    * Calling `.toPlayResult()` emits `Content-Type: application/problem+json; charset=utf-8`,
+    * `X-Content-Type-Options: nosniff`, and `Cache-Control: no-store`.
+    */
+  def environmentMismatch(
+      detail: String = "Webhook event environment does not match configured credentials."
+  ): PaymosProblemDetails =
+    localError(
+      status = 403,
+      code = "environment_mismatch",
+      title = "Forbidden",
+      detail = detail
+    )
+
   /** Constructs a sanitized, redacted local RFC 9457 Problem Details envelope (never leaking secrets). */
   def localError(
       status: Int,

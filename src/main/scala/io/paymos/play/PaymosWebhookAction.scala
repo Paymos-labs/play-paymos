@@ -1,10 +1,11 @@
 package io.paymos.play
 
-import io.paymos.play.core.{PaymosCatalog, PaymosProblemDetails, PaymosWebhookVerifier}
+import io.paymos.play.core.{PaymosCatalog, PaymosJson, PaymosProblemDetails, PaymosWebhookVerifier}
 import java.time.Instant
 import java.util.Locale
 import javax.inject.{Inject, Singleton}
 import org.apache.pekko.stream.Materializer
+import play.api.libs.json.JsBoolean
 import play.api.libs.streams.Accumulator
 import play.api.mvc.{
   ActionBuilder,
@@ -149,7 +150,7 @@ class PaymosWebhookAction(
       case Right(bytes)        => bytes
 
     val (primarySecret, previousSecret) = resolveSecrets(request)
-    val verification = PaymosWebhookVerifier.verify(
+    val matchedVerification = PaymosWebhookVerifier.verifyWithMatchedSecret(
       primarySecret = primarySecret,
       previousSecret = previousSecret,
       signatureHeader = sigHeaderOpt,
@@ -158,6 +159,7 @@ class PaymosWebhookAction(
       toleranceSeconds = config.webhookToleranceSeconds,
       maxBodyBytes = maxBytes
     )
+    val verification = matchedVerification.result
 
     if !verification.valid then
       val failureResult = verification.reason match
@@ -172,6 +174,31 @@ class PaymosWebhookAction(
         ev
       case _ =>
         return Future.successful(PaymosWebhookAction.InvalidPayloadResult)
+
+    // Enforce webhook environment parity strictly AFTER signature & JSON envelope verification
+    // and strictly BEFORE replayStore acquisition and downstream block execution.
+    val apiKeyIsTest = config.apiKeyExpectedIsTest
+    val primaryIsTest = primarySecret.flatMap(PaymosWebhookVerifier.inferWebhookSecretIsTest)
+    val previousIsTest = previousSecret.flatMap(PaymosWebhookVerifier.inferWebhookSecretIsTest)
+    val matchedSecretIsTest = matchedVerification.matchedSecretIsTest
+
+    val hasEnvConflict =
+      matchedVerification.environmentConflict ||
+        PaymosWebhookAction.hasEnvironmentConflict(
+          apiKeyIsTest,
+          primaryIsTest,
+          previousIsTest,
+          matchedSecretIsTest
+        )
+    if hasEnvConflict then
+      return Future.successful(PaymosWebhookAction.EnvironmentMismatchResult)
+
+    apiKeyIsTest.orElse(matchedSecretIsTest) match
+      case Some(expectedIsTest) =>
+        event.data.get("is_test").map(PaymosJson.toPlayJsValue) match
+          case Some(JsBoolean(actualIsTest)) if actualIsTest == expectedIsTest => ()
+          case _ => return Future.successful(PaymosWebhookAction.EnvironmentMismatchResult)
+      case None => ()
 
     replayStore.tryAcquire(event.eventId).flatMap { acquiredNew =>
       val isDuplicate = !acquiredNew
@@ -310,6 +337,13 @@ object PaymosWebhookAction:
         detail = "Webhook payload is malformed."
       )
       .toPlayResult()
+
+  private[play] val EnvironmentMismatchResult: Result =
+    PaymosProblemDetails.environmentMismatch().toPlayResult()
+
+  private[play] def hasEnvironmentConflict(envs: Option[Boolean]*): Boolean =
+    val defined = envs.flatten
+    defined.exists(_ == true) && defined.exists(_ == false)
 
   /** Returns `true` iff any `Content-Encoding` header contains a non-empty token other than `identity`
     * (case-insensitive, comma-list-aware across all repeated header lines).

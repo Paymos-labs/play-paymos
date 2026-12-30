@@ -123,6 +123,31 @@ object PaymosWebhookVerifier:
       event: Option[PaymosWebhookEvent]
   )
 
+  /** Verification outcome paired with the explicit environment (`is_test`) inferred from the exact
+    * signing secret that matched (`whsec_live_*` -> `Some(false)`, `whsec_test_*` -> `Some(true)`,
+    * generic unprefixed `whsec_*` or failed verification -> `None`) without exposing the raw secret.
+    */
+  final case class MatchedVerificationResult(
+      result: VerificationResult,
+      matchedSecretIsTest: Option[Boolean],
+      environmentConflict: Boolean = false
+  )
+
+  private final case class NormalizedSecret(
+      bytes: Array[Byte],
+      isTest: Option[Boolean]
+  )
+
+  /** Infers the explicit webhook environment (`is_test`) from a Paymos signing secret prefix:
+    * `whsec_live_*` -> `Some(false)`, `whsec_test_*` -> `Some(true)`, generic unprefixed `whsec_*`
+    * (or invalid/null) -> `None`.
+    */
+  def inferWebhookSecretIsTest(secret: String): Option[Boolean] =
+    if !PaymosRedactor.isValidWebhookSecret(secret) then None
+    else if secret.startsWith("whsec_live_") then Some(false)
+    else if secret.startsWith("whsec_test_") then Some(true)
+    else None
+
   private def failResult(
       reason: FailureReason,
       message: String,
@@ -247,75 +272,125 @@ object PaymosWebhookVerifier:
       toleranceSeconds: Long = PaymosCatalog.DefaultWebhookToleranceSeconds,
       maxBodyBytes: Int = MaxPayloadBytes
   ): VerificationResult =
+    verifyWithMatchedSecret(
+      primarySecret = primarySecret,
+      previousSecret = previousSecret,
+      signatureHeader = signatureHeader,
+      rawBody = rawBody,
+      nowSeconds = nowSeconds,
+      toleranceSeconds = toleranceSeconds,
+      maxBodyBytes = maxBodyBytes
+    ).result
+
+  /** Verifies a webhook using optional primary and optional rotated previous secret while also
+    * reporting the explicit environment (`is_test`) inferred from the exact signing secret that
+    * matched (handling secret deduplication without exposing raw secrets).
+    */
+  def verifyWithMatchedSecret(
+      primarySecret: Option[String],
+      previousSecret: Option[String],
+      signatureHeader: Option[String],
+      rawBody: Array[Byte],
+      nowSeconds: Long = Instant.now().getEpochSecond,
+      toleranceSeconds: Long = PaymosCatalog.DefaultWebhookToleranceSeconds,
+      maxBodyBytes: Int = MaxPayloadBytes
+  ): MatchedVerificationResult =
     // Step 1: Validate body ceiling BEFORE secret check (zero 413-vs-401 oracle).
     if maxBodyBytes < 1 then
-      return failResult(FailureReason.InvalidPayload, "maxBodyBytes must be a positive integer.")
+      return MatchedVerificationResult(
+        failResult(FailureReason.InvalidPayload, "maxBodyBytes must be a positive integer."),
+        None
+      )
     if rawBody == null then
-      return failResult(FailureReason.InvalidPayload, "Webhook raw payload bytes must not be null.")
+      return MatchedVerificationResult(
+        failResult(FailureReason.InvalidPayload, "Webhook raw payload bytes must not be null."),
+        None
+      )
     if rawBody.length > maxBodyBytes then
-      return failResult(
-        FailureReason.PayloadTooLarge,
-        s"Webhook payload exceeds maximum allowed size ($maxBodyBytes bytes)."
+      return MatchedVerificationResult(
+        failResult(
+          FailureReason.PayloadTooLarge,
+          s"Webhook payload exceeds maximum allowed size ($maxBodyBytes bytes)."
+        ),
+        None
       )
 
     // Step 2: Validate tolerance (0..86400s allowing 0) and clock BEFORE secret check.
     if toleranceSeconds < PaymosCatalog.MinWebhookToleranceSeconds ||
       toleranceSeconds > PaymosCatalog.MaxWebhookToleranceSeconds
     then
-      return failResult(
-        FailureReason.InvalidTolerance,
-        s"Webhook tolerance must be between ${PaymosCatalog.MinWebhookToleranceSeconds} and " +
-          s"${PaymosCatalog.MaxWebhookToleranceSeconds} seconds."
+      return MatchedVerificationResult(
+        failResult(
+          FailureReason.InvalidTolerance,
+          s"Webhook tolerance must be between ${PaymosCatalog.MinWebhookToleranceSeconds} and " +
+            s"${PaymosCatalog.MaxWebhookToleranceSeconds} seconds."
+        ),
+        None
       )
     if nowSeconds <= 0L || nowSeconds > PaymosCatalog.MaxUnixTimestamp then
-      return failResult(
-        FailureReason.InvalidClock,
-        "Reference Unix timestamp must be a positive 1..12-digit integer."
+      return MatchedVerificationResult(
+        failResult(
+          FailureReason.InvalidClock,
+          "Reference Unix timestamp must be a positive 1..12-digit integer."
+        ),
+        None
       )
 
     // Step 3: Validate X-Webhook-Signature presence & syntax BEFORE secret check.
     val rawHeader = signatureHeader.filter(_.nonEmpty) match
       case Some(h) => h
       case None =>
-        return failResult(
-          FailureReason.MissingSignature,
-          s"Missing ${PaymosCatalog.WebhookSignatureHeader} header."
+        return MatchedVerificationResult(
+          failResult(
+            FailureReason.MissingSignature,
+            s"Missing ${PaymosCatalog.WebhookSignatureHeader} header."
+          ),
+          None
         )
 
     val parsed = parseHeader(rawHeader) match
       case Some(p) => p
       case None =>
-        return failResult(
-          FailureReason.MalformedHeader,
-          s"Malformed ${PaymosCatalog.WebhookSignatureHeader} header."
+        return MatchedVerificationResult(
+          failResult(
+            FailureReason.MalformedHeader,
+            s"Malformed ${PaymosCatalog.WebhookSignatureHeader} header."
+          ),
+          None
         )
 
     // Step 4: Validate replay skew BEFORE secret check (overflow-safe BigInt arithmetic).
     val skewBig = (BigInt(nowSeconds) - BigInt(parsed.timestamp)).abs
     val skewOpt = if skewBig.isValidLong then Some(skewBig.toLong) else Some(Long.MaxValue)
     if skewBig > BigInt(toleranceSeconds) then
-      return failResult(
-        FailureReason.TimestampSkew,
-        "Webhook timestamp is outside the allowed replay tolerance window.",
-        timestamp = Some(parsed.timestamp),
-        signatureCount = parsed.digests.length,
-        skewSeconds = skewOpt
+      return MatchedVerificationResult(
+        failResult(
+          FailureReason.TimestampSkew,
+          "Webhook timestamp is outside the allowed replay tolerance window.",
+          timestamp = Some(parsed.timestamp),
+          signatureCount = parsed.digests.length,
+          skewSeconds = skewOpt
+        ),
+        None
       )
 
     // Step 5: Normalize secrets AFTER body/header/skew validation; run constant-work dummy HMAC if invalid.
-    val secretBytesList = normalizeSecrets(primarySecret, previousSecret)
-    if secretBytesList.isEmpty then
+    val secretEntries = normalizeSecrets(primarySecret, previousSecret)
+    if secretEntries.isEmpty then
       val dummyDigest = computeHmac(DummyTimingKeyBytes, parsed.timestampStr, rawBody)
       var dIdx = 0
       while dIdx < parsed.digests.length do
         val _ = MessageDigest.isEqual(parsed.digests(dIdx), dummyDigest)
         dIdx += 1
-      return failResult(
-        FailureReason.InvalidSecret,
-        "Webhook signature verification failed.",
-        timestamp = Some(parsed.timestamp),
-        signatureCount = parsed.digests.length,
-        skewSeconds = skewOpt
+      return MatchedVerificationResult(
+        failResult(
+          FailureReason.InvalidSecret,
+          "Webhook signature verification failed.",
+          timestamp = Some(parsed.timestamp),
+          signatureCount = parsed.digests.length,
+          skewSeconds = skewOpt
+        ),
+        None
       )
 
     // Step 6: Evaluate EVERY (secret, v1) pair with constant-time MessageDigest.isEqual.
@@ -323,14 +398,21 @@ object PaymosWebhookVerifier:
     var anyMatched = false
     var matchedSecretIndex = -1
     var matchedSignatureIndex = -1
+    var matchedLiveSecret = false
+    var matchedTestSecret = false
     var sIdx = 0
-    while sIdx < secretBytesList.length do
-      val expected = computeHmac(secretBytesList(sIdx), parsed.timestampStr, rawBody)
+    while sIdx < secretEntries.length do
+      val entry = secretEntries(sIdx)
+      val expected = computeHmac(entry.bytes, parsed.timestampStr, rawBody)
+      val isLiveEntry = entry.isTest.contains(false)
+      val isTestEntry = entry.isTest.contains(true)
       var vIdx = 0
       while vIdx < parsed.digests.length do
         val equal = MessageDigest.isEqual(parsed.digests(vIdx), expected)
         val firstMatch = equal & (matchedSecretIndex < 0)
         anyMatched |= equal
+        matchedLiveSecret |= (equal & isLiveEntry)
+        matchedTestSecret |= (equal & isTestEntry)
         if firstMatch then
           matchedSecretIndex = sIdx
           matchedSignatureIndex = vIdx
@@ -338,16 +420,26 @@ object PaymosWebhookVerifier:
       sIdx += 1
 
     if !anyMatched then
-      return failResult(
-        FailureReason.SignatureMismatch,
-        "Webhook signature verification failed.",
-        timestamp = Some(parsed.timestamp),
-        signatureCount = parsed.digests.length,
-        skewSeconds = skewOpt
+      return MatchedVerificationResult(
+        failResult(
+          FailureReason.SignatureMismatch,
+          "Webhook signature verification failed.",
+          timestamp = Some(parsed.timestamp),
+          signatureCount = parsed.digests.length,
+          skewSeconds = skewOpt
+        ),
+        None
       )
 
+    val envConflict = matchedLiveSecret & matchedTestSecret
+    val matchedEnv =
+      if envConflict then None
+      else if matchedLiveSecret then Some(false)
+      else if matchedTestSecret then Some(true)
+      else None
+
     val eventOpt = tryParseEnvelope(rawBody, requireKnownEventType = false)
-    VerificationResult(
+    val result = VerificationResult(
       valid = true,
       reason = None,
       message =
@@ -359,6 +451,7 @@ object PaymosWebhookVerifier:
       skewSeconds = skewOpt,
       event = eventOpt
     )
+    MatchedVerificationResult(result, matchedEnv, envConflict)
 
   /** Verifies a webhook from a UTF-8 string body, pre-checking size and lone surrogates before allocation. */
   def verifyString(
@@ -502,21 +595,24 @@ object PaymosWebhookVerifier:
   private def normalizeSecrets(
       primarySecret: Option[String],
       previousSecret: Option[String]
-  ): Vector[Array[Byte]] =
+  ): Vector[NormalizedSecret] =
     primarySecret match
       case None => Vector.empty
       case Some(primary) if !PaymosRedactor.isValidWebhookSecret(primary) => Vector.empty
       case Some(primary) =>
+        val pEntry = NormalizedSecret(
+          primary.getBytes(StandardCharsets.UTF_8),
+          inferWebhookSecretIsTest(primary)
+        )
         previousSecret match
-          case None => Vector(primary.getBytes(StandardCharsets.UTF_8))
+          case None => Vector(pEntry)
           case Some(prev) if !PaymosRedactor.isValidWebhookSecret(prev) =>
             // Fail closed uniformly if rotated previousSecret is empty or has an invalid format.
             Vector.empty
           case Some(prev) =>
-            val pBytes = primary.getBytes(StandardCharsets.UTF_8)
             val prevBytes = prev.getBytes(StandardCharsets.UTF_8)
-            if java.util.Arrays.equals(pBytes, prevBytes) then Vector(pBytes)
-            else Vector(pBytes, prevBytes)
+            if java.util.Arrays.equals(pEntry.bytes, prevBytes) then Vector(pEntry)
+            else Vector(pEntry, NormalizedSecret(prevBytes, inferWebhookSecretIsTest(prev)))
 
   private def computeHmac(secretBytes: Array[Byte], timestampStr: String, rawBody: Array[Byte]): Array[Byte] =
     try

@@ -101,6 +101,36 @@ final class PaymosPlayModuleAndActionSuite extends FunSuite:
       Map("paymos.api-key" -> "pk_test_only_1"),
       Map("paymos.api-key" -> "wgt_public_1", "paymos.api-secret" -> "sk_test_1"),
       Map("paymos.api-key" -> "pk_live_1", "paymos.api-secret" -> "sk_test_1"),
+      Map(
+        "paymos.api-key" -> "pk_live_1",
+        "paymos.api-secret" -> "sk_live_1",
+        "paymos.webhook.secret" -> "whsec_test_mismatch_1"
+      ),
+      Map(
+        "paymos.api-key" -> "pk_test_1",
+        "paymos.api-secret" -> "sk_test_1",
+        "paymos.webhook.secret" -> "whsec_live_mismatch_1"
+      ),
+      Map(
+        "paymos.api-key" -> "rk_live_1",
+        "paymos.api-secret" -> "sk_live_1",
+        "paymos.webhook.secret" -> "whsec_test_mismatch_2"
+      ),
+      Map(
+        "paymos.api-key" -> "rk_test_1",
+        "paymos.api-secret" -> "sk_test_1",
+        "paymos.webhook.secret" -> "whsec_live_mismatch_2"
+      ),
+      Map(
+        "paymos.api-key" -> "pk_live_1",
+        "paymos.api-secret" -> "sk_live_1",
+        "paymos.webhook.secret" -> "whsec_live_ok_1",
+        "paymos.webhook.previous-secret" -> "whsec_test_prev_bad_1"
+      ),
+      Map(
+        "paymos.webhook.secret" -> "whsec_live_only_1",
+        "paymos.webhook.previous-secret" -> "whsec_test_only_2"
+      ),
       Map("paymos.webhook.secret" -> "not_a_whsec"),
       Map("paymos.webhook.secret" -> ""),
       Map("paymos.webhook.previous-secret" -> PreviousSecret),
@@ -456,3 +486,137 @@ final class PaymosPlayModuleAndActionSuite extends FunSuite:
         .withBody(ByteString(unknownEvBytes))
       assertProblemResult(Helpers.call(endpoint, unknownReq), 400, "invalid_payload")
     finally Helpers.running(app)(())
+
+  test("PaymosConfig exposes expectedWebhookIsTest and PaymosWebhookAction enforces strict JsBoolean data.is_test before replayStore"):
+    val liveApiGenericWh = PaymosConfig.fromConfiguration(
+      Configuration.from(
+        Map(
+          "paymos.api-key" -> "pk_live_env_1",
+          "paymos.api-secret" -> "sk_live_env_1",
+          "paymos.webhook.secret" -> PrimarySecret
+        )
+      )
+    )
+    assertEquals(liveApiGenericWh.expectedWebhookIsTest, Some(false))
+
+    val testWebhookOnly = PaymosConfig.fromConfiguration(
+      Configuration.from(Map("paymos.webhook.secret" -> "whsec_test_only_env_1"))
+    )
+    assertEquals(testWebhookOnly.expectedWebhookIsTest, Some(true))
+
+    val genericWebhookOnly = PaymosConfig.fromConfiguration(
+      Configuration.from(Map("paymos.webhook.secret" -> PrimarySecret))
+    )
+    assertEquals(genericWebhookOnly.expectedWebhookIsTest, None)
+
+    // 1. Live apiKey + generic whsec_* enforces strict JsBoolean data.is_test == false before replayStore
+    withPlayApp(
+      Map(
+        "paymos.api-key" -> "pk_live_action_1",
+        "paymos.api-secret" -> "sk_live_action_1",
+        "paymos.webhook.secret" -> PrimarySecret
+      )
+    ) { app =>
+      given mat: Materializer = app.materializer
+      val store = app.injector.instanceOf[PaymosReplayStore]
+      val action = app.injector.instanceOf[PaymosWebhookAction].withClock(() => FixedNow)
+      val downstreamCalls = new AtomicInteger(0)
+      val endpoint = action.handle { req =>
+        downstreamCalls.incrementAndGet()
+        Results.Ok(req.event.eventId)
+      }
+
+      val rejectedPayloads: Seq[(String, String)] = Seq(
+        ("evt_live_reject_true", """{"invoice_id":"inv_1","is_test":true}"""),
+        ("evt_live_reject_missing", """{"invoice_id":"inv_1"}"""),
+        ("evt_live_reject_null", """{"invoice_id":"inv_1","is_test":null}"""),
+        ("evt_live_reject_string", """{"invoice_id":"inv_1","is_test":"false"}"""),
+        ("evt_live_reject_number", """{"invoice_id":"inv_1","is_test":0}""")
+      )
+      for (eventId, dataJson) <- rejectedPayloads do
+        val body =
+          s"""{"event_id":"$eventId","event_type":"invoice.paid","version":1,"occurred_at":$FixedNow,"data":$dataJson}"""
+            .getBytes("UTF-8")
+        val sig = PaymosWebhookVerifier.generateHeader(PrimarySecret, body, FixedNow)
+        val req = FakeRequest("POST", "/webhooks/paymos")
+          .withHeaders("X-Webhook-Signature" -> sig)
+          .withBody(ByteString(body))
+        assertProblemResult(Helpers.call(endpoint, req), 403, "environment_mismatch")
+        assertEquals(
+          Await.result(store.hasSeen(eventId), 5.seconds),
+          false,
+          s"Replay store must not record rejected event $eventId"
+        )
+      assertEquals(downstreamCalls.get(), 0)
+
+      // Runtime withSecrets conflicting with live apiKey fails closed with 403 before replayStore
+      val conflictingOverride = action.withSecrets(Some("whsec_test_override_99"), None).handle { req =>
+        downstreamCalls.incrementAndGet()
+        Results.Ok(req.event.eventId)
+      }
+      val conflictBody =
+        s"""{"event_id":"evt_live_conflict_override","event_type":"invoice.paid","version":1,"occurred_at":$FixedNow,"data":{"invoice_id":"inv_1","is_test":false}}"""
+          .getBytes("UTF-8")
+      val conflictSig = PaymosWebhookVerifier.generateHeader("whsec_test_override_99", conflictBody, FixedNow)
+      val conflictReq = FakeRequest("POST", "/webhooks/paymos")
+        .withHeaders("X-Webhook-Signature" -> conflictSig)
+        .withBody(ByteString(conflictBody))
+      assertProblemResult(Helpers.call(conflictingOverride, conflictReq), 403, "environment_mismatch")
+      assertEquals(Await.result(store.hasSeen("evt_live_conflict_override"), 5.seconds), false)
+      assertEquals(downstreamCalls.get(), 0)
+
+      // Matching strict boolean is_test: false succeeds and records in replayStore
+      val liveOkBody =
+        s"""{"event_id":"evt_live_ok_1","event_type":"invoice.paid","version":1,"occurred_at":$FixedNow,"data":{"invoice_id":"inv_1","is_test":false}}"""
+          .getBytes("UTF-8")
+      val liveOkSig = PaymosWebhookVerifier.generateHeader(PrimarySecret, liveOkBody, FixedNow)
+      val liveOkReq = FakeRequest("POST", "/webhooks/paymos")
+        .withHeaders("X-Webhook-Signature" -> liveOkSig)
+        .withBody(ByteString(liveOkBody))
+      val liveOkRes = Helpers.call(endpoint, liveOkReq)
+      assertEquals(Helpers.status(liveOkRes), 200)
+      assertEquals(downstreamCalls.get(), 1)
+      assertEquals(Await.result(store.hasSeen("evt_live_ok_1"), 5.seconds), true)
+    }
+
+    // 2. Webhook-only explicit whsec_test_* enforces strict JsBoolean data.is_test == true before replayStore
+    val testSecret = "whsec_test_action_only_001"
+    withPlayApp(Map("paymos.webhook.secret" -> testSecret)) { app =>
+      given mat: Materializer = app.materializer
+      val store = app.injector.instanceOf[PaymosReplayStore]
+      val action = app.injector.instanceOf[PaymosWebhookAction].withClock(() => FixedNow)
+      val downstreamCalls = new AtomicInteger(0)
+      val endpoint = action.handle { req =>
+        downstreamCalls.incrementAndGet()
+        Results.Ok(req.event.eventId)
+      }
+
+      val livePayloadOnTestSecret =
+        s"""{"event_id":"evt_test_reject_false","event_type":"invoice.paid","version":1,"occurred_at":$FixedNow,"data":{"invoice_id":"inv_2","is_test":false}}"""
+          .getBytes("UTF-8")
+      val sigReject = PaymosWebhookVerifier.generateHeader(testSecret, livePayloadOnTestSecret, FixedNow)
+      assertProblemResult(
+        Helpers.call(
+          endpoint,
+          FakeRequest("POST", "/webhooks/paymos")
+            .withHeaders("X-Webhook-Signature" -> sigReject)
+            .withBody(ByteString(livePayloadOnTestSecret))
+        ),
+        403,
+        "environment_mismatch"
+      )
+      assertEquals(Await.result(store.hasSeen("evt_test_reject_false"), 5.seconds), false)
+      assertEquals(downstreamCalls.get(), 0)
+
+      val testPayloadOk = eventBytes("evt_test_ok_1")
+      val sigOk = PaymosWebhookVerifier.generateHeader(testSecret, testPayloadOk, FixedNow)
+      val resOk = Helpers.call(
+        endpoint,
+        FakeRequest("POST", "/webhooks/paymos")
+          .withHeaders("X-Webhook-Signature" -> sigOk)
+          .withBody(ByteString(testPayloadOk))
+      )
+      assertEquals(Helpers.status(resOk), 200)
+      assertEquals(downstreamCalls.get(), 1)
+      assertEquals(Await.result(store.hasSeen("evt_test_ok_1"), 5.seconds), true)
+    }
